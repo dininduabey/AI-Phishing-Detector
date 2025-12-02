@@ -1,7 +1,12 @@
 import pandas as pd
 import numpy as np
 from pathlib import Path
+import os  # ← ADD THIS LINE
 import tarfile
+import mailbox
+from email import policy
+from email.parser import Parser
+from bs4 import BeautifulSoup
 
 class DatasetLoader:
     def __init__(self, base_path='../data/raw'):
@@ -82,7 +87,7 @@ class DatasetLoader:
         return result_df
 
     def load_spamassassin_corpus(self):
-        """Load SpamAssassin corpus emails"""
+        """Load SpamAssassin corpus emails from nested directories (DEBUGGED)"""
         spamassassin_dir = self.base_path / 'email_datasets' / 'spamassassin'
         
         if not spamassassin_dir.exists():
@@ -92,48 +97,45 @@ class DatasetLoader:
         emails = []
         labels = []
         
-        easy_ham_files = [
-            '20021010_easy_ham.tar.bz2',
-            '20030228_easy_ham.tar.bz2'
-        ]
-        
-        for filename in easy_ham_files:
-            filepath = spamassassin_dir / filename
-            if filepath.exists():
-                try:
-                    with tarfile.open(filepath, 'r:bz2') as tar:
-                        for member in tar.getmembers():
-                            if member.isfile() and member.name.endswith('.txt'):
-                                f = tar.extractfile(member)
-                                if f:
-                                    content = f.read().decode('utf-8', errors='ignore')
-                                    emails.append(content)
-                                    labels.append(0)
-                except Exception as e:
-                    print(f"⚠️  Error reading {filename}: {e}")
-        
-        spam_files = [
-            '20030228_spam.tar.bz2',
-            '20050311_spam_2.tar.bz2'
-        ]
-        
-        for filename in spam_files:
-            filepath = spamassassin_dir / filename
-            if filepath.exists():
-                try:
-                    with tarfile.open(filepath, 'r:bz2') as tar:
-                        for member in tar.getmembers():
-                            if member.isfile() and member.name.endswith('.txt'):
-                                f = tar.extractfile(member)
-                                if f:
-                                    content = f.read().decode('utf-8', errors='ignore')
-                                    emails.append(content)
-                                    labels.append(1)
-                except Exception as e:
-                    print(f"⚠️  Error reading {filename}: {e}")
+        # Walk through ALL subdirectories to find email files
+        for root, dirs, files in os.walk(spamassassin_dir):
+            print(f"🔍 Checking directory: {root}")  # DEBUG: Show directories
+            for file in files:
+                # Look for email files (any file without .tar/.bz2 extension)
+                if not file.endswith(('.tar', '.bz2', '.gz')):
+                    file_path = os.path.join(root, file)
+                    
+                    try:
+                        with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
+                            content = f.read()
+                            
+                            # Skip empty or very short content
+                            if len(content.strip()) < 10:
+                                continue
+                            
+                            # Determine label from directory name
+                            dir_name = os.path.basename(root).lower()
+                            print(f"📁 File: {file}, Directory: {dir_name}")  # DEBUG: Show file and dir
+                            
+                            if 'spam' in dir_name:
+                                label = 1  # Phishing/spam
+                                print(f"   🚨 Label: {label} (from 'spam' in {dir_name})")
+                            elif 'ham' in dir_name:
+                                label = 0  # Legitimate
+                                print(f"   ✅ Label: {label} (from 'ham' in {dir_name})")
+                            else:
+                                print(f"   ❓ Skipping (unknown type in {dir_name})")
+                                continue  # Skip unknown type
+                            
+                            emails.append(content)
+                            labels.append(label)
+                            
+                    except Exception as e:
+                        print(f"❌ Error reading {file_path}: {e}")  # DEBUG: Show errors
+                        continue  # Skip unreadable files
         
         if not emails:
-            print("⚠️  No emails loaded from SpamAssassin corpus")
+            print("⚠️  No SpamAssassin emails loaded")
             return pd.DataFrame({'email_content': [], 'label': []})
         
         df = pd.DataFrame({
@@ -141,5 +143,67 @@ class DatasetLoader:
             'label': labels
         })
         
-        print(f"✅ Loaded SpamAssassin corpus: {df.shape}")
+        print(f"✅ Loaded {len(df)} SpamAssassin emails")
+        print(f"   Class distribution: {dict(df['label'].value_counts().items())}")
+        
         return df
+
+    def load_phishing_corpus_mbox(self, filepath):
+        """Load phishing emails from .mbox format file"""
+        emails = []
+        
+        try:
+            # Try parsing as mbox first
+            mbox = mailbox.mbox(filepath, factory=mailbox.MaildirMessage)
+            for message in mbox:
+                body = self._extract_email_body(message)
+                if body:
+                    emails.append(body)
+            print(f"✅ Loaded {len(emails)} emails from mbox: {filepath}")
+            return emails
+        except Exception as e1:
+            print(f"⚠️ Not a valid mbox file ({e1}), trying raw text parse...")
+        
+        # Fallback: parse as raw text with 'From ' separator
+        try:
+            with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
+                content = f.read()
+            
+            # Split by mbox-style "From " separator
+            email_blocks = content.split('\nFrom ')
+            for block in email_blocks:
+                if 'Subject:' in block or 'From:' in block:
+                    try:
+                        parser = Parser()
+                        msg = parser.parsestr('From ' + block if not block.startswith('From ') else block)
+                        body = self._extract_email_body(msg)
+                        if body:
+                            emails.append(body)
+                    except:
+                        continue
+            print(f"✅ Loaded {len(emails)} emails from raw text: {filepath}")
+            return emails
+        except Exception as e2:
+            print(f"❌ Failed to parse phishing corpus: {e2}")
+            return []
+
+    def _extract_email_body(self, msg):
+        """Extract clean text body from email message"""
+        body = ""
+        if msg.is_multipart():
+            for part in msg.walk():
+                content_type = part.get_content_type()
+                content_disposition = str(part.get("Content-Disposition"))
+                if content_type == "text/plain" and "attachment" not in content_disposition:
+                    body = part.get_payload(decode=True).decode('utf-8', errors='ignore')
+                    break
+                elif content_type == "text/html" and "attachment" not in content_disposition:
+                    html = part.get_payload(decode=True).decode('utf-8', errors='ignore')
+                    soup = BeautifulSoup(html, 'html.parser')
+                    body = soup.get_text()
+        else:
+            payload = msg.get_payload(decode=True)
+            if payload:
+                body = payload.decode('utf-8', errors='ignore')
+        
+        return body.strip() if body else None
