@@ -8,6 +8,7 @@ __pycache__/
 env/
 venv/
 ENV/
+data/
 
 # Jupyter Notebook
 .ipynb_checkpoints
